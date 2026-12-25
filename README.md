@@ -16,13 +16,13 @@ formulation is standard. Nothing here is a novel attack.
 
 **"Most of the time it will work" is true — for random integers.** Measured on
 2000 random odd 64-bit integers against the product of all 9592 primes below
-10^5: a factor was found **90.6%** of the time. Mertens' third theorem predicts
+10^5: a factor was found **90.5%** of the time (1811/2000). Mertens' third theorem predicts
 90.2%. The agreement is the point: most integers have a small prime factor, so
 of course a GCD against a prime product usually finds one.
 
 **It is false for RSA.** A GCD can only surface a prime that is *already inside
 the product*. RSA primes are chosen to be large specifically so they are not.
-To reach 128-bit factors the product would need ~10^38 bits of storage; for
+To reach 128-bit factors the product would need ~10^39 bits of storage; for
 RSA-2048's 1024-bit factors, ~10^308 bits. The observable universe has ~10^80
 atoms. Batching makes trial division faster per candidate — it does not change
 which numbers it can reach.
@@ -49,12 +49,14 @@ Only stdio/stdlib/string/time; no `__int128`, no inline asm, no dependencies.
 ## Validation performed
 
 - **Self-test** (demo 0) checks the bignum layer: decimal round-trip, mul/divmod
-  inverse, `a == q*b + r` with `r < b`, borrow chains across every limb
+  inverse, `a == q*b + r` with `r < b`, the rare Knuth Algorithm D add-back
+  branch (`if (borrow)`), borrow chains across every limb
   (`2^160 - 1`), shift round-trips, bit lengths. Exits non-zero on any failure,
   so the results below it mean something.
 - **Independent cross-check.** Every published value was reproduced with
   Python's arbitrary-precision integers: the 121-bit product of primes ≤ 100,
-  `gcd(3233, P) = 3233`, `gcd(940233704722327570386607, P) = 99013`,
+  `gcd(3233, P) = 3233` (split via product-tree descent to `53 * 61`),
+  `gcd(940233704722327570386607, P) = 99013`,
   `gcd(N_256, P) = 1`, the 143816-bit full product, and
   `gcd(NA, NB*NC) = 75284497634965880895199029427` with an exact cofactor.
 - **Sanitizers.** Clean under `-fsanitize=address,undefined`.

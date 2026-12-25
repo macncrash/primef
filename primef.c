@@ -162,6 +162,23 @@ static void bn_shr(bn *x, int k) {
     bn_trim(x);
 }
 
+/* a += b */
+static void bn_add(bn *a, const bn *b) {
+    u64 carry = 0;
+    int i, nmax = a->n > b->n ? a->n : b->n;
+    if (b->n == 0) return;
+    bn_reserve(a, nmax + 1);
+    for (i = a->n; i < nmax; i++) a->d[i] = 0;
+    a->n = nmax;
+    for (i = 0; i < nmax; i++) {
+        u64 bi = (i < b->n) ? b->d[i] : 0;
+        u64 cur = (u64)a->d[i] + bi + carry;
+        a->d[i] = (u32)cur;
+        carry = cur >> 32;
+    }
+    if (carry) { a->d[a->n] = (u32)carry; a->n++; }
+}
+
 /* a -= b, requires a >= b */
 static void bn_sub(bn *a, const bn *b) {
     u64 borrow = 0;
@@ -395,8 +412,10 @@ static char *bn_to_dec(const bn *x) {
     u32 *ch;
     char *out;
     int cap = 64, cnt = 0, len = 0, i;
+    size_t out_cap;
     if (x->n == 0) {
         out = (char *)malloc(2);
+        if (!out) die("out of memory");
         out[0] = '0'; out[1] = '\0';
         return out;
     }
@@ -413,10 +432,12 @@ static char *bn_to_dec(const bn *x) {
         ch[cnt++] = bn_divmod_u32(&t, 1000000000u);
     }
     bn_free(&t);
-    out = (char *)malloc((size_t)cnt * 9 + 2);
+    out_cap = (size_t)cnt * 9 + 2;
+    out = (char *)malloc(out_cap);
     if (!out) die("out of memory");
-    len += snprintf(out + len, 16, "%u", ch[cnt - 1]);
-    for (i = cnt - 2; i >= 0; i--) len += snprintf(out + len, 16, "%09u", ch[i]);
+    len += snprintf(out + len, out_cap - (size_t)len, "%u", ch[cnt - 1]);
+    for (i = cnt - 2; i >= 0; i--)
+        len += snprintf(out + len, out_cap - (size_t)len, "%09u", ch[i]);
     out[len] = '\0';
     free(ch);
     return out;
@@ -458,7 +479,7 @@ static void product_tree(bn *out, const u32 *vals, int cnt) {
     bn *lvl;
     int n, i;
     if (cnt == 0) { bn_set_u32(out, 1); return; }
-    lvl = (bn *)malloc(sizeof(bn) * cnt);
+    lvl = (bn *)malloc(sizeof(bn) * (size_t)cnt);
     if (!lvl) die("out of memory");
     for (i = 0; i < cnt; i++) { bn_init(&lvl[i]); bn_set_u32(&lvl[i], vals[i]); }
     n = cnt;
@@ -530,41 +551,68 @@ static void demo_thread_example(const u32 *pr, int npr) {
     bn_gcd(&g, &N, &P);
     bn_print("  gcd(3233, P) = ", &g);
 
-    if (bn_cmp_u32(&g, 1) > 0) {
+    if (bn_cmp(&g, &N) == 0) {
+        /* Both factors (53 and 61) are <= 100, so one GCD returns N itself:
+         * the classic batch-GCD collision. Binary-split P to separate them. */
+        int lo = 0, hi = upto, splits = 0;
+        bn sub, sg, qd, rd;
+        bn_init(&sub); bn_init(&sg); bn_init(&qd); bn_init(&rd);
+        printf("  (both factors are <= 100, so gcd == N; splitting P to separate them)\n");
+        while (hi - lo > 1) {
+            int mid = lo + (hi - lo) / 2;
+            splits++;
+            product_tree(&sub, pr + lo, mid - lo);
+            bn_gcd(&sg, &N, &sub);
+            if (bn_cmp_u32(&sg, 1) > 0 && bn_cmp(&sg, &N) < 0) {
+                bn_copy(&g, &sg);
+                break;
+            }
+            if (bn_cmp(&sg, &N) == 0) hi = mid;
+            else lo = mid;
+        }
+        bn_divmod(&qd, &rd, &N, &g);
+        bn_print("  split factor  = ", &g);
+        bn_print("  cofactor      = ", &qd);
+        printf("  => VERIFIED: recovered non-trivial factors in %d product-tree splits.\n",
+               splits);
+        bn_free(&sub); bn_free(&sg); bn_free(&qd); bn_free(&rd);
+    } else if (bn_cmp_u32(&g, 1) > 0) {
         bn qd, rd;
         bn_init(&qd); bn_init(&rd);
         bn_divmod(&qd, &rd, &N, &g);
         bn_print("  cofactor      = ", &qd);
-        printf("  => VERIFIED: one GCD recovered a factor, no trial loop.\n");
+        printf("  => VERIFIED: one GCD recovered a non-trivial factor.\n");
         bn_free(&qd); bn_free(&rd);
     }
     bn_free(&P); bn_free(&N); bn_free(&g);
 }
 
-/* The claim as stated: ~100 big products, one GCD each */
+/* The claim as stated: "every 100th prime" -> ~100 balanced strided products */
 static void demo_batched(const u32 *pr, int npr, int ngroups, const char *label,
                          const char *decimal) {
     bn N, g, Pg;
-    int per, gi, found = -1;
+    u32 *grp;
+    int gi, k, found = -1, built = 0;
     double t0, t_build = 0.0, t_gcd = 0.0;
     int total_bits = 0;
 
     bn_init(&N); bn_init(&g); bn_init(&Pg);
     bn_from_dec(&N, decimal);
+    grp = (u32 *)malloc(sizeof(u32) * (size_t)(npr / ngroups + 2));
+    if (!grp) die("out of memory");
 
     printf("\n  --- %s ---\n", label);
     bn_print("  N = ", &N);
     printf("  N has %d bits\n", bn_bits(&N));
 
-    per = (npr + ngroups - 1) / ngroups;
     for (gi = 0; gi < ngroups; gi++) {
-        int lo = gi * per;
-        int hi = lo + per;
-        if (lo >= npr) break;
-        if (hi > npr) hi = npr;
+        int m = 0;
+        for (k = gi; k < npr; k += ngroups) grp[m++] = pr[k];
+        if (m == 0) break;
+        built++;
 
         t0 = now_sec();
-        product_tree(&Pg, pr + lo, hi - lo);
+        product_tree(&Pg, grp, m);
         t_build += now_sec() - t0;
         total_bits += bn_bits(&Pg);
 
@@ -574,12 +622,13 @@ static void demo_batched(const u32 *pr, int npr, int ngroups, const char *label,
 
         if (bn_cmp_u32(&g, 1) > 0 && found < 0) {
             found = gi;
-            printf("  group %d (primes %u..%u) -> gcd = ", gi, pr[lo], pr[hi - 1]);
+            printf("  group %d (stride %d, %d primes: %u..%u) -> gcd = ",
+                   gi, ngroups, m, grp[0], grp[m - 1]);
             { char *s = bn_to_dec(&g); printf("%s\n", s); free(s); }
         }
     }
 
-    printf("  built %d products, %d bits total\n", ngroups, total_bits);
+    printf("  built %d products, %d bits total\n", built, total_bits);
     if (show_timing)
         printf("  time: build %.4fs, gcd %.4fs\n", t_build, t_gcd);
     if (found >= 0)
@@ -587,6 +636,7 @@ static void demo_batched(const u32 *pr, int npr, int ngroups, const char *label,
     else
         printf("  => NO factor found: N has no prime factor in the sieved range\n");
 
+    free(grp);
     bn_free(&N); bn_free(&g); bn_free(&Pg);
 }
 
@@ -634,7 +684,7 @@ static void demo_hit_rate(const u32 *pr, int npr, u32 bound) {
 
 /* Why RSA is unaffected */
 static void demo_rsa(const u32 *pr, int npr) {
-    bn P, N, g, p1, q1, chk;
+    bn P, N, g, p1, q1;
     const char *P128 = "231812997753178156187858325029616499841";
     const char *Q128 = "282806483917220614599887799811179276779";
     double bits_needed;
@@ -642,7 +692,7 @@ static void demo_rsa(const u32 *pr, int npr) {
     rule("4. The same method against an RSA-shaped number");
 
     bn_init(&P); bn_init(&N); bn_init(&g);
-    bn_init(&p1); bn_init(&q1); bn_init(&chk);
+    bn_init(&p1); bn_init(&q1);
 
     bn_from_dec(&p1, P128);
     bn_from_dec(&q1, Q128);
@@ -671,11 +721,11 @@ static void demo_rsa(const u32 *pr, int npr) {
            bn_bits(&p1));
     printf("    By the prime number theorem, the product of all primes below\n");
     printf("    X has about X/ln(2) bits, so P would occupy roughly\n");
-    bits_needed = 128.0 - 0.5288; /* log2(2^128 / ln 2) */
+    bits_needed = 128.0 + 0.5288; /* log2(2^128 / ln 2) = 128 - log2(ln 2) */
     printf("    2^%.1f bits ~= 10^%.0f bits of memory.\n",
            bits_needed, bits_needed * 0.30103);
     printf("    For RSA-2048 (1024-bit factors) that becomes 10^%.0f bits.\n",
-           (1024.0 - 0.53) * 0.30103);
+           (1024.0 + 0.5288) * 0.30103);
     printf("    The observable universe holds about 10^80 atoms.\n");
 
     printf("\n  => CLAIM REFUTED as a factoring attack. Batch trial division\n");
@@ -684,7 +734,7 @@ static void demo_rsa(const u32 *pr, int npr) {
     printf("     and RSA primes are chosen far outside it on purpose.\n");
 
     bn_free(&P); bn_free(&N); bn_free(&g);
-    bn_free(&p1); bn_free(&q1); bn_free(&chk);
+    bn_free(&p1); bn_free(&q1);
 }
 
 /* Where the idea genuinely pays off: shared primes across many moduli */
@@ -775,43 +825,34 @@ static void self_test(void) {
 
     /* reconstruct: a == q*b + r */
     for (i = 0; i < 64; i++) {
-        bn t2, t3;
-        bn_init(&t2); bn_init(&t3);
+        bn t2;
+        bn_init(&t2);
         bn_set_u64(&a, rng_next());
         bn_mul_u32(&a, (u32)(rng_next() | 1));
         bn_set_u64(&b, (rng_next() >> 20) | 1);
         bn_divmod(&q, &r, &a, &b);
         bn_mul(&t2, &q, &b);
-        bn_copy(&t3, &t2);
-        bn_add_u32(&t3, 0);
-        if (!bn_is_zero(&r)) {
-            u64 rv = r.d[0] | ((r.n > 1) ? ((u64)r.d[1] << 32) : 0);
-            bn_set_u64(&t3, rv);
-            bn_mul(&t2, &q, &b);
-            /* t2 + r */
-            {
-                bn sum; bn_init(&sum);
-                bn_copy(&sum, &t2);
-                { /* add r limbwise */
-                    u64 carry = 0; int k;
-                    bn_reserve(&sum, (sum.n > r.n ? sum.n : r.n) + 1);
-                    for (k = sum.n; k < r.n; k++) sum.d[k] = 0;
-                    if (r.n > sum.n) sum.n = r.n;
-                    for (k = 0; k < sum.n; k++) {
-                        u64 cur = (u64)sum.d[k] + ((k < r.n) ? r.d[k] : 0) + carry;
-                        sum.d[k] = (u32)cur;
-                        carry = cur >> 32;
-                    }
-                    if (carry) { bn_reserve(&sum, sum.n + 1); sum.d[sum.n] = (u32)carry; sum.n++; }
-                }
-                CHECK(bn_cmp(&sum, &a) == 0, "a == q*b + r");
-                bn_free(&sum);
-            }
-        } else {
-            CHECK(bn_cmp(&t2, &a) == 0, "a == q*b");
-        }
+        bn_add(&t2, &r);
+        CHECK(bn_cmp(&t2, &a) == 0, "a == q*b + r");
         CHECK(bn_cmp(&r, &b) < 0, "r < b");
-        bn_free(&t2); bn_free(&t3);
+        bn_free(&t2);
+    }
+
+    /* Knuth Algorithm D add-back path (if (borrow) in bn_divmod):
+     * V = 0x80000000_FFFFFFFF_FFFFFFFF, U = (2^32 - 2) * V - 1.
+     * After Knuth's 2-limb test qhat is 2^32 - 2 (still 1 too large),
+     * forcing the rare add-back loop to recover q = 2^32 - 3, r = V - 1. */
+    {
+        bn exp_q, exp_r;
+        bn_init(&exp_q); bn_init(&exp_r);
+        bn_from_dec(&a, "170141183460469231694793815564170035201");
+        bn_from_dec(&b, "39614081275578912870481526783");
+        bn_set_u32(&exp_q, 4294967293u);
+        bn_from_dec(&exp_r, "39614081275578912870481526782");
+        bn_divmod(&q, &r, &a, &b);
+        CHECK(bn_cmp(&q, &exp_q) == 0, "knuth-D add-back quotient");
+        CHECK(bn_cmp(&r, &exp_r) == 0, "knuth-D add-back remainder");
+        bn_free(&exp_q); bn_free(&exp_r);
     }
 
     /* subtraction: a - b + b == a, including long borrow chains */
@@ -823,18 +864,7 @@ static void self_test(void) {
         bn_copy(&t2, &a);
         bn_sub(&t2, &b);
         CHECK(bn_cmp(&t2, &a) < 0, "a - b < a");
-        {   /* add b back */
-            u64 carry = 0; int k;
-            bn_reserve(&t2, (t2.n > b.n ? t2.n : b.n) + 1);
-            for (k = t2.n; k < b.n; k++) t2.d[k] = 0;
-            if (b.n > t2.n) t2.n = b.n;
-            for (k = 0; k < t2.n; k++) {
-                u64 cur = (u64)t2.d[k] + ((k < b.n) ? b.d[k] : 0) + carry;
-                t2.d[k] = (u32)cur;
-                carry = cur >> 32;
-            }
-            if (carry) { bn_reserve(&t2, t2.n + 1); t2.d[t2.n] = (u32)carry; t2.n++; }
-        }
+        bn_add(&t2, &b);
         CHECK(bn_cmp(&t2, &a) == 0, "(a - b) + b == a");
         bn_free(&t2);
     }
