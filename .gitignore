@@ -1,0 +1,4 @@
+# build output
+primef
+*.o
+*.dSYM/
